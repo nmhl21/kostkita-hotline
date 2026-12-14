@@ -84,6 +84,9 @@ async function streamLive(conversation, onToken) {
         if (tc.id) slot.id = tc.id;
         if (tc.function?.name) slot.name = tc.function.name;
         if (tc.function?.arguments) slot.arguments += tc.function.arguments;
+        // Gemini 3 requires the thought signature echoed back with the
+        // tool call, otherwise the next round 400s.
+        if (tc.extra_content) slot.extra_content = tc.extra_content;
         toolCalls.set(tc.index, slot);
       }
     }
@@ -96,12 +99,14 @@ async function streamLive(conversation, onToken) {
 
     // Record the assistant turn with its tool calls, then run each tool.
     const calls = [...toolCalls.values()];
+    calls.forEach((c, i) => { if (!c.id) c.id = `call_${round}_${i}`; });
     conversation.push({
       role: 'assistant',
       content: roundText || null,
-      tool_calls: calls.map((c) => ({
-        id: c.id, type: 'function',
+      tool_calls: calls.map((c, i) => ({
+        id: c.id || `call_${round}_${i}`, type: 'function',
         function: { name: c.name, arguments: c.arguments || '{}' },
+        ...(c.extra_content ? { extra_content: c.extra_content } : {}),
       })),
     });
     for (const call of calls) {
