@@ -32,12 +32,18 @@ import { ROOMS } from './knowledge.js';
 
 const BASE_URL = process.env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai';
 const MODEL = process.env.GEMINI_MODEL || 'gemini-3-flash-preview';
+// Optional second model tried once after the primary's retries are
+// exhausted (e.g. a model with a separate free-tier quota bucket).
+// Empty (default) = disabled; the primary model never changes.
+const FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || '';
 
 export const MODE = process.env.GEMINI_API_KEY ? 'live' : 'mock';
 
 let liveClient = null;
 if (MODE === 'live') {
-  liveClient = new OpenAI({ apiKey: process.env.GEMINI_API_KEY, baseURL: BASE_URL });
+  // maxRetries 0: the SDK's own quick retries burn the per-minute quota
+  // window; streamLive does its own slower backoff instead (below).
+  liveClient = new OpenAI({ apiKey: process.env.GEMINI_API_KEY, baseURL: BASE_URL, maxRetries: 0 });
   console.log(`[gemini] live mode — model ${MODEL} via ${BASE_URL}`);
 } else {
   console.log('[gemini] MOCK mode — GEMINI_API_KEY is not set. No call to Google is made.');
@@ -56,40 +62,96 @@ export async function streamReply(conversation, onToken) {
 }
 
 // ---------------------------------------------------------------- live ----
+// Free-tier Gemini enforces a per-minute quota; a burst of calls (or a
+// demo retake) earns HTTP 429s. On a voice call, waiting a few seconds
+// beats speaking the "gangguan" fallback, so 429/503 are retried with
+// backoff before giving up. A retry is only safe while NO text token of
+// this turn has been emitted yet — once the caller has heard part of
+// the reply, restarting would repeat it, so partial turns never retry.
+const RETRY_DELAYS_MS = (process.env.GEMINI_RETRY_DELAYS_MS || '8000,20000')
+  .split(',').map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n >= 0);
+
+export function isRetryableError(err) {
+  const status = err?.status ?? err?.response?.status;
+  return status === 429 || status === 503;
+}
+
+function retryAfterMs(err) {
+  const h = err?.headers;
+  const raw = typeof h?.get === 'function' ? h.get('retry-after') : h?.['retry-after'];
+  const secs = Number(raw);
+  return Number.isFinite(secs) && secs > 0 ? Math.min(secs * 1000, 30000) : 0;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// One streaming round against one model. state.emitted flips true the
+// moment a text token reaches onToken (i.e. the caller's ear).
+async function attemptRound(model, conversation, onToken, state) {
+  const stream = await liveClient.chat.completions.create({
+    model,
+    messages: conversation,
+    tools: TOOL_SCHEMAS,
+    stream: true,
+  });
+
+  let roundText = '';
+  const toolCalls = new Map(); // index -> {id, name, arguments}
+  for await (const chunk of stream) {
+    const delta = chunk.choices?.[0]?.delta;
+    if (!delta) continue;
+    if (typeof delta.content === 'string' && delta.content) {
+      roundText += delta.content;
+      state.emitted = true;
+      onToken(delta.content, false);
+    }
+    for (const tc of delta.tool_calls || []) {
+      const slot = toolCalls.get(tc.index) || { id: tc.id || '', name: '', arguments: '' };
+      if (tc.id) slot.id = tc.id;
+      if (tc.function?.name) slot.name = tc.function.name;
+      if (tc.function?.arguments) slot.arguments += tc.function.arguments;
+      // Gemini 3 requires the thought signature echoed back with the
+      // tool call, otherwise the next round 400s.
+      if (tc.extra_content) slot.extra_content = tc.extra_content;
+      toolCalls.set(tc.index, slot);
+    }
+  }
+  return { roundText, toolCalls };
+}
+
+// Primary model with backoff retries, then (if configured) one attempt
+// on the fallback model. Retrying a round is safe: conversation is only
+// mutated after a round completes, and tools run between rounds, so a
+// retried round never re-executes a tool or re-speaks text.
+export async function roundWithRetry(conversation, onToken, state, attemptFn = attemptRound) {
+  let lastErr;
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      return await attemptFn(MODEL, conversation, onToken, state);
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableError(err) || state.emitted || attempt === RETRY_DELAYS_MS.length) break;
+      const wait = Math.max(RETRY_DELAYS_MS[attempt], retryAfterMs(err));
+      console.warn(`[gemini] ${err.status} from ${MODEL}; retry ${attempt + 1}/${RETRY_DELAYS_MS.length} in ${Math.round(wait / 1000)}s`);
+      await sleep(wait);
+    }
+  }
+  if (FALLBACK_MODEL && FALLBACK_MODEL !== MODEL && isRetryableError(lastErr) && !state.emitted) {
+    console.warn(`[gemini] primary exhausted; trying fallback model ${FALLBACK_MODEL}`);
+    return attemptFn(FALLBACK_MODEL, conversation, onToken, state);
+  }
+  throw lastErr;
+}
+
 async function streamLive(conversation, onToken) {
   // Tool-call loop: Gemini may answer with tool calls; run them locally,
   // feed the results back, and let Gemini compose the spoken reply.
   // Capped at 4 rounds so a confused model cannot loop forever on a call.
   let fullText = '';
+  const state = { emitted: false };
   for (let round = 0; round < 4; round++) {
-    const stream = await liveClient.chat.completions.create({
-      model: MODEL,
-      messages: conversation,
-      tools: TOOL_SCHEMAS,
-      stream: true,
-    });
-
-    let roundText = '';
-    const toolCalls = new Map(); // index -> {id, name, arguments}
-    for await (const chunk of stream) {
-      const delta = chunk.choices?.[0]?.delta;
-      if (!delta) continue;
-      if (typeof delta.content === 'string' && delta.content) {
-        roundText += delta.content;
-        fullText += delta.content;
-        onToken(delta.content, false);
-      }
-      for (const tc of delta.tool_calls || []) {
-        const slot = toolCalls.get(tc.index) || { id: tc.id || '', name: '', arguments: '' };
-        if (tc.id) slot.id = tc.id;
-        if (tc.function?.name) slot.name = tc.function.name;
-        if (tc.function?.arguments) slot.arguments += tc.function.arguments;
-        // Gemini 3 requires the thought signature echoed back with the
-        // tool call, otherwise the next round 400s.
-        if (tc.extra_content) slot.extra_content = tc.extra_content;
-        toolCalls.set(tc.index, slot);
-      }
-    }
+    const { roundText, toolCalls } = await roundWithRetry(conversation, onToken, state);
+    fullText += roundText;
 
     if (toolCalls.size === 0) {
       conversation.push({ role: 'assistant', content: roundText });
