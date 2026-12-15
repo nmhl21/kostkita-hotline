@@ -36,6 +36,15 @@ const MODEL = process.env.GEMINI_MODEL || 'gemini-3-flash-preview';
 // exhausted (e.g. a model with a separate free-tier quota bucket).
 // Empty (default) = disabled; the primary model never changes.
 const FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || '';
+// Voice latency: default to low reasoning effort so the first spoken
+// token arrives fast. GEMINI_REASONING_EFFORT overrides ('minimal',
+// 'medium', ...); 'none' or an explicit empty value omits the parameter.
+const REASONING_EFFORT = (() => {
+  const raw = process.env.GEMINI_REASONING_EFFORT;
+  if (raw === undefined) return 'low';
+  const v = raw.trim().toLowerCase();
+  return v === '' || v === 'none' ? null : v;
+})();
 
 export const MODE = process.env.GEMINI_API_KEY ? 'live' : 'mock';
 
@@ -88,11 +97,28 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // One streaming round against one model. state.emitted flips true the
 // moment a text token reaches onToken (i.e. the caller's ear).
 async function attemptRound(model, conversation, onToken, state) {
+  try {
+    return await runRound(model, conversation, onToken, state, REASONING_EFFORT);
+  } catch (err) {
+    // Some models/endpoints reject reasoning_effort with 400. If nothing
+    // has been spoken yet, retry this round once without the parameter
+    // rather than failing the call.
+    const status = err?.status ?? err?.response?.status;
+    if (REASONING_EFFORT && status === 400 && !state.emitted) {
+      console.warn(`[gemini] 400 with reasoning_effort=${REASONING_EFFORT}; retrying round without it`);
+      return runRound(model, conversation, onToken, state, null);
+    }
+    throw err;
+  }
+}
+
+async function runRound(model, conversation, onToken, state, reasoningEffort) {
   const stream = await liveClient.chat.completions.create({
     model,
     messages: conversation,
     tools: TOOL_SCHEMAS,
     stream: true,
+    ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
   });
 
   let roundText = '';
