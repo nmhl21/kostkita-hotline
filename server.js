@@ -34,9 +34,14 @@ import fastifyWs from '@fastify/websocket';
 import fastifyFormBody from '@fastify/formbody';
 import dotenv from 'dotenv';
 
+import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+
 import { streamReply, MODE } from './src/gemini.js';
 import { buildSystemPrompt, WELCOME_GREETING } from './src/system-prompt.js';
 import { ROOMS } from './src/knowledge.js';
+import { mintVoiceToken } from './src/access-token.js';
+import { CALL_PAGE_HTML } from './src/call-page.js';
 
 dotenv.config();
 
@@ -71,6 +76,54 @@ fastify.get('/', async (_req, reply) => {
 });
 
 fastify.get('/healthz', async () => ({ ok: true, mode: MODE, sessions: sessions.size }));
+
+// --- Browser web call (Voice JS SDK) -------------------------------------
+// /call is just a page; the sensitive part is /token, which mints a Voice
+// access token against the account balance. It therefore only exists
+// while WEB_CALL_ENABLED=1 (turned on for recording sessions, off during
+// judging). Secrets/tokens are never logged.
+const WEB_CALL_ENABLED = process.env.WEB_CALL_ENABLED === '1';
+
+fastify.get('/call', async (_req, reply) => {
+  reply.type('text/html').send(CALL_PAGE_HTML);
+});
+
+let sdkBundleCache = null;
+fastify.get('/call/sdk.js', async (_req, reply) => {
+  if (!sdkBundleCache) {
+    // Twilio no longer hosts the Voice SDK 2.x on a public CDN, so serve
+    // the official bundle from our own dependency.
+    const require = createRequire(import.meta.url);
+    const { dirname, join } = await import('node:path');
+    // The package exports map only exposes '.', so resolve the entry
+    // (es5/twilio.js) and step up to the dist bundle next to it.
+    const entryDir = dirname(require.resolve('@twilio/voice-sdk'));
+    const sdkPath = join(entryDir, '..', 'dist', 'twilio.min.js');
+    sdkBundleCache = await readFile(sdkPath);
+  }
+  reply.type('application/javascript').send(sdkBundleCache);
+});
+
+fastify.get('/token', async (_req, reply) => {
+  if (!WEB_CALL_ENABLED) {
+    reply.code(404).send({ error: 'not found' });
+    return;
+  }
+  try {
+    const token = mintVoiceToken({
+      accountSid: process.env.TWILIO_ACCOUNT_SID,
+      apiKey: process.env.TWILIO_API_KEY,
+      apiSecret: process.env.TWILIO_API_SECRET,
+      twimlAppSid: process.env.TWILIO_TWIML_APP_SID,
+      identity: 'nur-demo',
+      ttlSeconds: 600,
+    });
+    reply.header('cache-control', 'no-store').send({ token, identity: 'nur-demo' });
+  } catch {
+    // Deliberately generic: never echo which credential is missing.
+    reply.code(503).send({ error: 'web call not configured' });
+  }
+});
 
 function escapeXml(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');

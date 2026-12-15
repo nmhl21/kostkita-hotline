@@ -96,6 +96,34 @@ commit `.env`.
    If that voice sounds wrong, pick an `id-ID` voice in the Console
    (Voice configuration) and set `TTS_VOICE` in `.env`.
 
+## Browser web call (Voice JS SDK)
+
+`GET /call` is a small page with Call/Hangup buttons that talks to the
+same agent from the browser — no PSTN leg, so a take costs only the
+client leg ($0.004/min) + Conversation Relay ($0.07/min). It exists to
+record a clean live end-to-end demo; judges can still dial the real
+number.
+
+Setup (once, in the Twilio Console): create a Standard API key and a
+TwiML App whose Voice Request URL is this server's `/twiml` (POST) —
+the same ConversationRelay TwiML the phone number uses. Then set:
+
+```
+WEB_CALL_ENABLED=1
+TWILIO_ACCOUNT_SID=AC…
+TWILIO_API_KEY=SK…
+TWILIO_API_SECRET=…
+TWILIO_TWIML_APP_SID=AP…
+```
+
+`GET /token` mints a 10-minute Voice access token (identity `nur-demo`,
+outgoing application = the TwiML App) **only while
+`WEB_CALL_ENABLED=1`**; otherwise it returns 404. Anyone who can fetch
+a token can spend account balance, so enable it only during
+recording/demo sessions and turn it back off afterwards. The Voice SDK
+2.x bundle is served from our own `@twilio/voice-sdk` dependency at
+`/call/sdk.js` (Twilio no longer hosts 2.x on a public CDN).
+
 ## Demo video (under 3 minutes)
 
 See `VIDEO-SCRIPT.md`. The first 10–15 seconds must show a live call
